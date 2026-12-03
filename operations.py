@@ -104,6 +104,72 @@ def waybills(c,month="",vid=None):
     if vid is not None:q+=" AND vehicle_id=?";params.append(vid)
     return [dict(r) for r in c.execute(q+" ORDER BY day,id",params)]
 
+def waybill_review(c,month,vid,p=None,*,sheets=None):
+    """Reconcile recorded evidence without rewriting readings or inferring fuel events."""
+    sheets=waybills(c,month,vid) if sheets is None else sheets
+    rows=[{**s,"km":None,"blocked":[],"warnings":[]} for s in sheets]
+    blocked=[];warnings=[];comparisons=[]
+    required=p is not None and (p.get("input_mode","waybills")!="monthly" or any(p.get(k) for k in ("first_ref","last_ref","first_date","last_date")))
+    corrected=p is not None and p.get("km_override") is not None and bool(p.get("km_reason"))
+    def issue(message,row=None,warning=False):
+        (warnings if warning else blocked).append(message)
+        if row is not None:row["warnings" if warning else "blocked"].append(message)
+    if not rows:
+        if required:issue("Нет путевых листов за месяц")
+        return {"count":0,"km":None,"rows":[],"blocked":blocked,"warnings":warnings,"comparisons":comparisons}
+    days=Counter(s["day"] for s in rows)
+    for i,s in enumerate(rows):
+        label=s["number"]+" ("+s["day"]+")"
+        a,b=s["odo_first"],s["odo_last"]
+        if a is None or b is None:
+            issue("Неполные показания одометра: "+label,s,warning=bool(corrected or not required))
+        elif b<a:
+            issue("Обратный одометр: "+label,s,warning=corrected)
+        else:s["km"]=writeoff.rounded(b-a)
+        if days[s["day"]]>1:issue("Не подтверждён порядок нескольких путевых листов за день: "+s["day"],s)
+        if i:
+            prev=rows[i-1]
+            if prev["day"]!=s["day"] and prev["odo_last"] is not None and a is not None:
+                gap=writeoff.rounded(a-prev["odo_last"])
+                if gap<0:issue("Пересекающиеся показания путевых листов: "+label,s)
+                elif gap>0:issue("Разрыв одометра между листами: "+label+" · "+str(gap)+" км",s,warning=corrected)
+            # Refuelling between shifts can legitimately change the tank balance.
+            if prev["fuel_last"] is not None and s["fuel_first"] is not None and abs(prev["fuel_last"]-s["fuel_first"])>.005:
+                issue("Остатки между листами различаются: сверьте заправки и передачи · "+label,s,warning=True)
+    ordered=all(s["km"] is not None for s in rows) and all(n==1 for n in days.values()) and not any(a["odo_last"]>b["odo_first"] for a,b in zip(rows,rows[1:]) if a["odo_last"] is not None and b["odo_first"] is not None)
+    km=writeoff.rounded(sum(s["km"] for s in rows)) if ordered else None
+    if p is not None:
+        first,last=rows[0],rows[-1]
+        for key,label,s,col in (("first_ref","Первый лист",first,"number"),("last_ref","Последний лист",last,"number"),("first_date","Дата первого листа",first,"day"),("last_date","Дата последнего листа",last,"day")):
+            value=p.get(key)
+            if value and value!=s[col]:issue(label+" не совпадает с реестром",s)
+            elif required and key.endswith("_ref") and not value:issue("Не указан "+label.lower(),s)
+        for key,label,s,col in (("odo_first","Начальный одометр",first,"odo_first"),("odo_last","Конечный одометр",last,"odo_last"),("start","Начальный остаток",first,"fuel_first"),("end","Конечный остаток",last,"fuel_last")):
+            value,recorded=p.get(key),s[col]
+            match=None if value is None or recorded is None else abs(value-recorded)<.005
+            comparisons.append({"field":key,"label":label,"monthly":value,"waybill":recorded,"matches":match})
+            if match is False:issue(label+" в месячной карточке не совпадает с путевым листом",s,warning=bool(corrected and key.startswith("odo_")))
+        monthly_km=p.get("km_override")
+        if monthly_km is None and p.get("odo_first") is not None and p.get("odo_last") is not None:
+            monthly_km=writeoff.rounded(p["odo_last"]-p["odo_first"])
+        if monthly_km is not None and km is not None and abs(monthly_km-km)>.005:
+            issue("Месячный пробег не совпадает с суммой по путевым листам",warning=corrected)
+    return {"count":len(rows),"km":km,"rows":rows,"blocked":list(dict.fromkeys(blocked)),"warnings":list(dict.fromkeys(warnings)),"comparisons":comparisons}
+
+def waybill_register(c,month):
+    writeoff.month_bounds(month)
+    grouped=defaultdict(list)
+    for s in waybills(c,month):grouped[s["vehicle_id"]].append(s)
+    rows=[];vehicles=[]
+    for vid,sheets in grouped.items():
+        p,revision=writeoff.stored(c,month,vid)
+        review=waybill_review(c,month,vid,p if revision else None,sheets=sheets)
+        rows.extend(review["rows"])
+        v=c.execute("SELECT plate,make,model FROM vehicles WHERE id=?",(vid,)).fetchone()
+        vehicles.append({"id":vid,"plate":v["plate"],"model":v["make"]+" "+v["model"],**{k:review[k] for k in ("count","km","blocked","warnings","comparisons")}})
+    closed=c.execute("SELECT 1 FROM writeoff_closures WHERE month=?",(month,)).fetchone() is not None
+    return {"month":month,"closed":closed,"rows":sorted(rows,key=lambda s:(s["day"],s["id"])),"vehicles":vehicles}
+
 def suggestion(c,month,vid,p):
     sheets=waybills(c,month,vid);v=c.execute("SELECT * FROM vehicles WHERE id=?",(vid,)).fetchone()
     if not v:raise ValueError("Автомобиль не найден")
@@ -142,7 +208,13 @@ def suggestion(c,month,vid,p):
         for k,col in (("summer_norm","summer"),("winter_norm","winter")):
             if p.get(k) is None and history[col] is not None:result[k]=history[col]
     else:flags.append("История норм за период неполная или нормы изменялись: проверьте вручную")
-    return {"fields":result,"flags":flags,"waybills":len(sheets)}
+    review=waybill_review(c,month,vid,p,sheets=sheets)
+    # Do not offer ambiguous boundaries or reversed readings as automatic input.
+    if len({s["day"] for s in sheets})!=len(sheets):
+        for key in ("first_ref","first_date","last_ref","last_date","odo_first","odo_last","start","end"):result.pop(key,None)
+    if any(s["odo_first"] is not None and s["odo_last"] is not None and s["odo_last"]<s["odo_first"] for s in sheets):
+        for key in ("odo_first","odo_last"):result.pop(key,None)
+    return {"fields":result,"flags":list(dict.fromkeys([*flags,*review["blocked"],*review["warnings"]])),"waybills":len(sheets),"review":review}
 
 def month_list(c,year):
     if not re.fullmatch(r"\d{4}",year) or not 1<=int(year)<=9998:raise ValueError("Некорректный год")

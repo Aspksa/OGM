@@ -53,6 +53,27 @@ class ApiAuditTests(unittest.TestCase):
         external=Path(self.tmp.name)/"external";external.mkdir()
         copy=maintenance.backup(self.db,"external",external)
         self.assertEqual(copy.parent,external.resolve())
+    def test_waybill_register_reconciliation_and_legacy_api(self):
+        self.assertEqual(self.request("POST","/api/employees",{"last_name":"Тест","first_name":"Водитель"})[0],200)
+        self.assertEqual(self.request("POST","/api/vehicles",{"make":"Test","model":"Car","plate":"A123AA","employee_id":1,"fuel_type":"Дизель","summer":10,"winter":12})[0],200)
+        sheet={"vehicle_id":1,"employee_id":1,"number":"15","day":"2026-10-01","odo_first":100,"odo_last":200,"fuel_first":30,"fuel_last":20}
+        self.assertEqual(self.request("POST","/api/ops/waybill",sheet)[0],200)
+        code,raw=self.request("GET","/api/ops/waybills?month=2026-10")
+        self.assertEqual(code,200)
+        self.assertIsInstance(json.loads(raw),list)
+        payload={"input_mode":"waybills","start":30,"end":20,"odo_first":100,"odo_last":200,"first_ref":"15","last_ref":"15","capacity":60,"season":"summer","summer_norm":10,"fuel_reviewed":True,"fuel_review_reason":"Проверено"}
+        self.assertEqual(self.request("POST","/api/writeoff/save",{"month":"2026-10","vehicle_id":1,"revision":0,"reason":"Проверено","payload":payload})[0],200)
+        code,raw=self.request("GET","/api/ops/waybill-register?month=2026-10")
+        data=json.loads(raw)
+        self.assertEqual((code,data["rows"][0]["km"],data["vehicles"][0]["blocked"]),(200,100,[]))
+        self.assertFalse(data["closed"])
+        self.assertTrue(all(x["matches"] for x in data["vehicles"][0]["comparisons"]))
+        self.assertEqual(self.request("GET","/api/ops/waybill-register?month=invalid")[0],400)
+        # A registered sheet changed after the monthly card was saved.
+        self.assertEqual(self.request("POST","/api/ops/waybill",{**sheet,"id":1,"fuel_last":19})[0],200)
+        check=json.loads(self.request("GET","/api/automation/readiness?month=2026-10")[1])
+        self.assertFalse(check["ready"])
+        self.assertEqual(self.request("POST","/api/writeoff/month-action",{"month":"2026-10","action":"close","reason":"Попытка закрытия"})[0],400)
 
 class HeaderAuditTests(unittest.TestCase):
     def test_reordered_header(self):
