@@ -94,13 +94,11 @@ def readiness(c,month,report=None):
         if z["unconfirmed"]:blocked.append("Неподтверждённые операции")
         monthly=p.get("input_mode")=="monthly"
         if not monthly and (not p.get("first_ref") or not p.get("last_ref")):blocked.append("Не указаны путевые листы")
-        if not r.get("closed"):
-            sheets=operations.waybills(c,month,x["id"])
-            refs={s["number"] for s in sheets}
-            if (not monthly or p.get("first_ref") or p.get("last_ref")) and (p.get("first_ref") not in refs or p.get("last_ref") not in refs):blocked.append("Первый или последний лист отсутствует в реестре")
-            if sheets and (not monthly or p.get("first_ref") or p.get("last_ref")) and (p.get("first_ref")!=sheets[0]["number"] or p.get("last_ref")!=sheets[-1]["number"]):blocked.append("Первый или последний лист не совпадает с реестром")
-            if len({s["day"] for s in sheets})!=len(sheets):blocked.append("Не подтверждён порядок нескольких путевых листов за день")
-            if any(a["odo_last"] is not None and b["odo_first"] is not None and a["odo_last"]>b["odo_first"] for a,b in zip(sheets,sheets[1:])):blocked.append("Пересекающиеся показания путевых листов")
+        # New snapshots retain the review made at closure; old snapshots never
+        # consult today's registry to reinterpret a historical report.
+        review=x.get("waybill_review",{})
+        blocked.extend(review.get("blocked",[]))
+        warnings.extend(review.get("warnings",[]))
         for flag in z["flags"]:
             if monthly and flag=="Не указана вместимость бака":warnings.append(flag);continue
             if flag in ("Нет подтверждённого остатка прошлого месяца","Использован скорректированный пробег вместо показаний одометра","Нет полного комплекта показаний одометра","Конечный одометр меньше начального"):

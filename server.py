@@ -214,6 +214,7 @@ class Handler(BaseHTTPRequestHandler):
                     kind=parts.path.split("/")[-1]
                     month=args.get("month",[""])[0]
                     if kind=="waybills": result=operations.waybills(c,month)
+                    elif kind=="waybill-register":result=operations.waybill_register(c,month)
                     elif kind=="suggest":
                         vid=int(args.get("id",["0"])[0])
                         result=operations.suggestion(c,month,vid,writeoff.stored(c,month,vid)[0])

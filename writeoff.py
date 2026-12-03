@@ -9,6 +9,8 @@ import re
 import zipfile
 import fuel
 
+MANUAL_SOURCES={"cash":"Наличные","supplier":"Сторонняя организация","other":"Прочее / источник не указан"}
+
 SCHEMA="""
 CREATE TABLE IF NOT EXISTS writeoff_months(
  month TEXT NOT NULL, vehicle_id INTEGER NOT NULL REFERENCES vehicles(id),
@@ -163,8 +165,12 @@ def clean(c,month,vid,d):
         if product not in ("Бензин","Дизель"): raise ValueError("Укажите вид топлива")
         doc=text(op.get("document")); confirmed=op.get("confirmed") is True
         if confirmed and not doc: raise ValueError("Для подтверждения укажите документ или основание")
-        out["manual"].append({"date":day.isoformat(),"kind":kind,"liters":liters,"fuel_type":product,
-          "organization":text(op.get("organization")),"document":doc,"confirmed":confirmed,"note":text(op.get("note"))})
+        source=op.get("source","other")
+        if not isinstance(source,str) or source not in MANUAL_SOURCES:raise ValueError("Укажите источник ручной операции")
+        organization=text(op.get("organization"))
+        if kind=="in" and source=="supplier" and confirmed and not organization:raise ValueError("Для подтверждения сторонней заправки укажите организацию")
+        out["manual"].append({"date":day.isoformat(),"kind":kind,"liters":liters,"fuel_type":product,"source":source if kind=="in" else "other",
+          "organization":organization,"document":doc,"confirmed":confirmed,"note":text(op.get("note"))})
     return out
 
 def assign_month_card(c,month,vid,v,card_id,reason,fuel_type):
@@ -259,12 +265,16 @@ def calculate(p,card,vehicle_fuel,prev,issues=()):
     if rawkm is not None and p.get("km_override") is not None and abs(rawkm-km)>0.005: flags.append("Использован скорректированный пробег вместо показаний одометра")
 
     if p.get("input_mode")!="monthly" and (not p.get("first_ref") or not p.get("last_ref")): flags.append("Не указаны первый/последний путевые листы")
-    ins=outs=unconfirmed=0
+    ins=outs=unconfirmed=Decimal(0)
+    manual_sources={k:Decimal(0) for k in MANUAL_SOURCES}
     for op in p.get("manual",[]):
         if not vehicle_fuel or op["fuel_type"]!=vehicle_fuel: flags.append("Ручная операция: вид топлива не совпадает или не указан");continue
-        if not op["confirmed"]: unconfirmed+=op["liters"];flags.append("Есть неподтверждённые ручные операции")
-        if op["kind"]=="in": ins+=op["liters"]
-        else: outs+=op["liters"]
+        liters=Decimal(str(op["liters"]))
+        if not op["confirmed"]: unconfirmed+=liters;flags.append("Есть неподтверждённые ручные операции")
+        if op["kind"]=="in":
+            ins+=liters
+            manual_sources[op.get("source","other")]+=liters
+        else: outs+=liters
         if capacity and op["liters"]>capacity and op["kind"]=="in": flags.append("Ручная заправка превышает вместимость")
     actual=rounded(Decimal(str(initial))+Decimal(str(card))+Decimal(str(ins))-Decimal(str(outs))-Decimal(str(end))) if initial is not None and end is not None and vehicle_fuel else None
     if km==0 and actual is not None and actual>0:flags.append("Нулевой пробег при положительном расходе")
@@ -280,7 +290,7 @@ def calculate(p,card,vehicle_fuel,prev,issues=()):
                 if abs(sk+wk-km)>0.005: flags.append("Сумма сезонных пробегов не совпадает")
                 else: norm=rounded((Decimal(str(sk))*Decimal(str(sn))+Decimal(str(wk))*Decimal(str(wn)))/100)
     if norm is None: flags.append("Не определён расход по норме")
-    return {"start":initial,"end":end,"raw_km":rawkm,"km":km,"card":card,"manual_in":rounded(ins),"manual_out":rounded(outs),"unconfirmed":rounded(unconfirmed),"actual":actual,"norm":norm,"difference":rounded(actual-norm) if actual is not None and norm is not None else None,"flags":list(dict.fromkeys(flags))}
+    return {"start":initial,"end":end,"raw_km":rawkm,"km":km,"card":card,"manual_in":rounded(ins),"manual_out":rounded(outs),"manual_sources":{k:rounded(v) for k,v in manual_sources.items()},"unconfirmed":rounded(unconfirmed),"actual":actual,"norm":norm,"difference":rounded(actual-norm) if actual is not None and norm is not None else None,"flags":list(dict.fromkeys(flags))}
 
 def report(c,month):
     month_bounds(month)
@@ -338,11 +348,14 @@ def report(c,month):
             result["flags"]=[f for f in result["flags"] if not f.startswith("Отрицательный фактический расход") and f!="Нулевой пробег при положительном расходе"]
             result["flags"].append("Фактический расход ожидает подтверждения заправок")
         import operations
-        suggestion=operations.suggestion(c,month,v["id"],{**p,"season":""})["fields"]
+        suggested=operations.suggestion(c,month,v["id"],{**p,"start":result["start"],"season":""})
+        suggestion=suggested["fields"]
+        waybill_review=suggested["review"]
+        result["flags"]=list(dict.fromkeys([*result["flags"],*waybill_review["blocked"]]))
         auto_season=suggestion.get("season","")
         if auto_season not in ("summer","winter"):auto_season=""
         history=[{k:t[k] for k in ("id","card_number","moment","operation","station","product","category","price","quantity","amount","flags")} for t in by[v["id"]]]
-        rows.append({"previous_closed":previous_closed,"fuel_history":history,"previous_odo":previous_odo(c,month,v["id"]),"auto_season":auto_season,"current_cards":candidates,"card_details":assigned_cards,"suggested_card_ids":[x["id"] for x in cards if v["employee_id"] is not None and x["employee_id"]==v["employee_id"]],"id":v["id"],"plate":ident.get("plate",v["plate"]),"model":ident.get("model",v["make"]+" "+v["model"]),"fuel_type":kind,"driver":ident.get("driver"," ".join(filter(None,driver)) if driver else ""), "revision":rev,"payload":p,"previous":prev,"result":result})
+        rows.append({"waybill_review":waybill_review,"previous_closed":previous_closed,"fuel_history":history,"previous_odo":previous_odo(c,month,v["id"]),"auto_season":auto_season,"current_cards":candidates,"card_details":assigned_cards,"suggested_card_ids":[x["id"] for x in cards if v["employee_id"] is not None and x["employee_id"]==v["employee_id"]],"id":v["id"],"plate":ident.get("plate",v["plate"]),"model":ident.get("model",v["make"]+" "+v["model"]),"fuel_type":kind,"driver":ident.get("driver"," ".join(filter(None,driver)) if driver else ""), "revision":rev,"payload":p,"previous":prev,"result":result})
     sources=[{"id":r["id"],"name":r["name"],"rows":json.loads(r["rows_json"]),"at":r["at"]} for r in c.execute("SELECT * FROM writeoff_sources WHERE month=? ORDER BY id DESC",(month,))]
     audit=[dict(r) for r in c.execute("SELECT * FROM writeoff_audit WHERE month=? ORDER BY id DESC",(month,))]
     return {"month":month,"rows":rows,"cards":cards,"fuel_months":ledger["months"],"unassigned":sum(1 for r in ops if not r["vehicle_id"]),"sources":sources,"audit":audit,"closed":False}
@@ -421,10 +434,10 @@ def export(c,month):
             if cell.row<=8 or cell.row==total: cell.fill=PatternFill("solid",fgColor="324860");cell.font=Font(bold=True,color="FFFFFF")
     ws["A4"].font=Font(size=16,bold=True);ws["A4"].alignment=Alignment(horizontal="center")
     ws.freeze_panes="F9";ws.print_title_rows="7:8";ws.print_area=f"A1:R{total+3}";ws.sheet_properties.pageSetUpPr.fitToPage=True;ws.page_setup.orientation="landscape";ws.page_setup.paperSize=ws.PAPERSIZE_A3;ws.page_setup.fitToWidth=1;ws.page_setup.fitToHeight=0;ws.page_margins=PageMargins(left=.25,right=.25,top=.35,bottom=.35,header=.1,footer=.1)
-    detail=wb.create_sheet("Операции вручную");detail.append(["Госномер","Дата","Тип","Топливо","Литры","Организация","Документ","Подтверждено","Примечание"])
+    detail=wb.create_sheet("Операции вручную");detail.append(["Госномер","Дата","Тип","Топливо","Литры","Организация","Документ","Подтверждено","Примечание","Источник поступления"])
     for r in data["rows"]:
         for op in r["payload"].get("manual",[]):
-            detail.append([r["plate"],op["date"],op["kind"],op["fuel_type"],op["liters"],op["organization"],op["document"],"Да" if op["confirmed"] else "Нет",op["note"]])
+            detail.append([r["plate"],op["date"],op["kind"],op["fuel_type"],op["liters"],op["organization"],op["document"],"Да" if op["confirmed"] else "Нет",op["note"],MANUAL_SOURCES.get(op.get("source","other"),MANUAL_SOURCES["other"]) if op["kind"]=="in" else "Слив / передача"])
             for cell in detail[detail.max_row]:
                 if isinstance(cell.value,str): cell.data_type="s"
     out=BytesIO();wb.save(out);return out.getvalue()
